@@ -142,7 +142,14 @@
 			status = "disabled";
 		};
 
-		clk_lsi: clk-lsi {
+		clk_lsi1: clk-lsi1 {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+			clock-frequency = <DT_FREQ_K(32)>;
+			status = "disabled";
+		};
+
+		clk_lsi2: clk-lsi2 {
 			compatible = "fixed-clock";
 			#clock-cells = <0>;
 			clock-frequency = <DT_FREQ_K(32)>;
