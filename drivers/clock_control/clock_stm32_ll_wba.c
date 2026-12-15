@@ -4,14 +4,21 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <inttypes.h>
 #include <soc.h>
 #include <stm32_bitops.h>
 #include <stm32_ll_bus.h>
 #include <stm32_ll_pwr.h>
 #include <stm32_ll_rcc.h>
 #include <stm32_ll_system.h>
+#include <stm32_ll_tim.h>
 #include <stm32_ll_utils.h>
 #include <zephyr/drivers/clock_control.h>
+#include <zephyr/drivers/counter.h>
+#include <zephyr/drivers/counter/stm32.h>
+#include <zephyr/kernel.h>
+#include <zephyr/sys/atomic.h>
+#include <zephyr/sys/printk.h>
 #include <zephyr/sys/util.h>
 #include <zephyr/sys/__assert.h>
 #include <zephyr/drivers/clock_control/stm32_clock_control.h>
@@ -27,6 +34,34 @@
 
 #define RCC_CALC_FLASH_FREQ __LL_RCC_CALC_HCLK_FREQ
 #define GET_CURRENT_FLASH_PRESCALER LL_RCC_GetAHBPrescaler
+
+#if defined(STM32_LSI_ENABLED)
+#if DT_NODE_HAS_STATUS(DT_NODELABEL(clk_lsi2), okay)
+#if defined(CONFIG_STM32WBA_LSI2_CALIBRATION_PERIOD) && (CONFIG_STM32WBA_LSI2_CALIBRATION_PERIOD > 0)
+
+BUILD_ASSERT(DT_NODE_HAS_STATUS(DT_NODELABEL(timers16), okay),
+		"TIM16 must be enabled to use LSI2 calibration");
+
+#define TIM16_COUNTER		DT_CHILD(DT_NODELABEL(timers16), counter)
+#define CAPTURE_CH		0U			/* Zephyr channel 0 is TIM16 CH1. */
+#define CAPTURE_DIV		8U
+
+static const struct device *const tim16 = DEVICE_DT_GET(TIM16_COUNTER);
+
+K_SEM_DEFINE(capture_done, 0, 1);
+static uint16_t captures[2];
+static unsigned int capture_count;
+
+#endif /* CONFIG_STM32WBA_LSI2_CALIBRATION_PERIOD */
+#endif /* DT_NODE_HAS_STATUS(DT_NODELABEL(clk_lsi2), okay) */
+
+/**
+ * @brief Variable holding the "current frequency of LSI", according
+ * to the potential calibration process. This variable is updated each
+ * time a new calibration of the LSI frequency is performed.
+ */
+static atomic_t stm32wba_lsi_frequency = ATOMIC_INIT(STM32_LSI_FREQ);
+#endif /* STM32_LSI_ENABLED */
 
 static uint32_t get_bus_clock(uint32_t clock, uint32_t prescaler)
 {
@@ -250,7 +285,8 @@ static int stm32_clock_control_get_subsys_rate(const struct device *dev,
 #endif
 #if defined(STM32_LSI_ENABLED)
 	case STM32_SRC_LSI:
-		*rate = STM32_LSI_FREQ;
+		*rate = (uint32_t)atomic_get(&stm32wba_lsi_frequency);
+		printk("LSI frequency: %u Hz\n", *rate);
 		break;
 #endif
 #if defined(STM32_HSI_ENABLED)
@@ -476,10 +512,17 @@ static void set_up_fixed_clock_sources(void)
 	if (IS_ENABLED(STM32_LSI_ENABLED)) {
 		/* LSI control belongs to the back-up domain */
 		stm32_backup_domain_enable_access();
-
+#if DT_NODE_HAS_STATUS(DT_NODELABEL(clk_lsi1), okay)
 		LL_RCC_LSI1_Enable();
 		while (LL_RCC_LSI1_IsReady() != 1) {
 		}
+#endif
+
+#if DT_NODE_HAS_STATUS(DT_NODELABEL(clk_lsi2), okay)
+		LL_RCC_LSI2_Enable();
+		while (LL_RCC_LSI2_IsReady() != 1) {
+		}
+#endif
 
 		stm32_backup_domain_disable_access();
 	}
@@ -624,6 +667,143 @@ int stm32_clock_control_init(const struct device *dev)
 
 	return 0;
 }
+
+#if defined(STM32_LSI_ENABLED)
+#if DT_NODE_HAS_STATUS(DT_NODELABEL(clk_lsi2), okay)
+#if defined(CONFIG_STM32WBA_LSI2_CALIBRATION_PERIOD) && (CONFIG_STM32WBA_LSI2_CALIBRATION_PERIOD > 0)
+static void capture_cb(const struct device *dev, uint8_t chan,
+               counter_capture_flags_t flags, uint32_t ticks, void *user_data)
+{
+    ARG_UNUSED(dev);
+    ARG_UNUSED(chan);
+    ARG_UNUSED(flags);
+    ARG_UNUSED(user_data);
+
+    if (capture_count < ARRAY_SIZE(captures)) {
+        captures[capture_count++] = (uint16_t)ticks;
+        if (capture_count == ARRAY_SIZE(captures)) {
+            k_sem_give(&capture_done);
+        }
+    }
+}
+
+static int GetLSIFrequency(uint32_t *hz)
+{
+    const uint32_t tim_hz = counter_get_frequency(tim16);
+    int ret;
+    int stop_ret;
+
+    if (tim_hz == 0U) {
+        return -EIO;
+    }
+
+    capture_count = 0;
+    k_sem_reset(&capture_done);
+
+    LL_TIM_SetRemap(TIM16, LL_TIM_TIM16_TI1_RMP_LSI);
+    ret = counter_capture_configure(tim16, CAPTURE_CH,
+                    COUNTER_CAPTURE_RISING_EDGE |
+                    COUNTER_CAPTURE_STM32_PRESCALER_DIV8 |
+                    COUNTER_CAPTURE_STM32_FILTER_DTS_DIV32_N8,
+                    capture_cb, NULL);
+    if (ret != 0) {
+        return ret;
+    }
+
+    LL_TIM_ClearFlag_CC1(TIM16);
+    LL_TIM_ClearFlag_CC1OVR(TIM16);
+
+    ret = counter_start(tim16);
+    if (ret != 0) {
+        return ret;
+    }
+
+    ret = counter_enable_capture(tim16, CAPTURE_CH);
+    if (ret == 0) {
+        ret = k_sem_take(&capture_done, K_MSEC(20));
+        int disable_ret = counter_disable_capture(tim16, CAPTURE_CH);
+
+        if (ret == -EAGAIN) {
+            ret = -ETIMEDOUT;
+        } else if (ret == 0) {
+            ret = disable_ret;
+        }
+    }
+
+    stop_ret = counter_stop(tim16);
+    if (ret != 0 || stop_ret != 0) {
+        return ret != 0 ? ret : stop_ret;
+    }
+
+    /* TIM16 runs with a 0xffff top; unsigned subtraction handles wrap. */
+    uint16_t delta = (uint16_t)(captures[1] - captures[0]);
+
+    if (delta == 0U) {
+        return -ERANGE;
+    }
+
+    *hz = ((uint64_t)tim_hz * CAPTURE_DIV + delta / 2U) / delta;
+    printk("LSI2: measured %" PRIu32 " Hz (TIM16: %" PRIu32 " Hz, %u ticks over %u cycles)\n",
+           *hz, tim_hz, (unsigned int)delta, CAPTURE_DIV);
+    return 0;
+}
+
+static int LSI2_Measure_Frequency(uint32_t *hz)
+{
+    if (!device_is_ready(tim16) || !LL_RCC_LSI2_IsReady()) {
+        return -ENODEV;
+    }
+
+    /* The remap selects LSI, not LSI2 explicitly. Require LSI2 alone. */
+    if (LL_RCC_LSI1_IsReady()) {
+        return -EBUSY;
+    }
+
+    return GetLSIFrequency(hz);
+}
+
+static int LSI2_Recalibrate(void)
+{
+    uint32_t hz;
+    int ret = LSI2_Measure_Frequency(&hz);
+
+    if (ret == 0) {
+        atomic_set(&stm32wba_lsi_frequency, hz);
+    }
+
+    return ret;
+}
+
+uint32_t lsi2_get_frequency(void)
+{
+    return (uint32_t)atomic_get(&stm32wba_lsi_frequency);
+}
+
+static void LSI2_Periodic_Calib(void *p1, void *p2, void *p3)
+{
+    ARG_UNUSED(p1);
+    ARG_UNUSED(p2);
+    ARG_UNUSED(p3);
+
+    printk("LSI2: calibration started on TIM16 CH1 (period %d ms)\n",
+           CONFIG_STM32WBA_LSI2_CALIBRATION_PERIOD);
+
+    for (;;) {
+        int ret = LSI2_Recalibrate();
+
+        if (ret != 0) {
+            printk("LSI2: measurement failed (%d), keeping %" PRIu32 " Hz\n",
+                   ret, lsi2_get_frequency());
+        }
+        k_sleep(K_MSEC(CONFIG_STM32WBA_LSI2_CALIBRATION_PERIOD));
+    }
+}
+
+K_THREAD_DEFINE(lsi2_cal_thread, 1024, LSI2_Periodic_Calib,
+        NULL, NULL, NULL, K_LOWEST_APPLICATION_THREAD_PRIO, 0, 0);
+#endif /* CONFIG_STM32WBA_LSI2_CALIBRATION_PERIOD && (CONFIG_STM32WBA_LSI2_CALIBRATION_PERIOD > 0) */
+#endif /* DT_NODE_HAS_STATUS(DT_NODELABEL(clk_lsi2), okay) */
+#endif /* STM32_LSI_ENABLED */
 
 /**
  * @brief RCC device, note that priority is intentionally set to 1 so

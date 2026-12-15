@@ -138,4 +138,31 @@ config CLOCK_STM32_N6_PRESERVE_BOOT_CONFIG
 	  The application's devicetree must describe the retained clock and
 	  external-memory hardware state.
 
+
+menu "STM32WBA LSI2 options"
+	depends on SOC_SERIES_STM32WBAX
+	depends on $(dt_nodelabel_enabled,clk_lsi2)
+
+config STM32WBA_LSI2_CALIBRATION_PERIOD
+	int "LSI2Calibration Period (ms)"
+	depends on COUNTER_TIMER_STM32 && COUNTER_CAPTURE
+	range 0 400000
+	default 15000
+	help
+	  Interval at which runtime measurements should be performed, in milliseconds
+
+	  Since the LSI2 RC frequency is affected by temperature, which is not stable
+	  across time, it is recommended to perform measurements of the LSI2 frequency
+	  at regular intervals to obtain better accuracy.
+
+	  This property enables runtime LSI2 measurement if present. In this case,
+	  a background thread is created and performs LSI2 measurements, sleeping
+	  the amount of time specified in this property between each measure.
+
+	  Setting this option to the default value of "0" disables Periodic
+	  calibration - the result of a single measure performed at boot will be
+	  treated as LSI frequency for the lifetime of the application.
+
+endmenu # DT_HAS_ST_STM32WB0_LSI_CLOCK_ENABLED
+
 endif # CLOCK_CONTROL_STM32_CUBE
